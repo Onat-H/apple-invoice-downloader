@@ -19,6 +19,10 @@ function sanitizeFilename(filename) {
     .substring(0, 150);
 }
 
+// Hinweis: \w matcht in JS keine Umlaute, deshalb [^\s]+ für den Monat
+// (sonst scheitert "März" und das Datum bleibt "unknown").
+const DATE_REGEX = /(\d{1,2}\.\s+[^\s]+\s+\d{4})/;
+
 function parseGermanDate(dateStr) {
   const months = {
     'Jan.': '01', 'Feb.': '02', 'März': '03', 'Apr.': '04',
@@ -36,11 +40,52 @@ function parseGermanDate(dateStr) {
   return dateStr.replace(/[.\s]/g, '-');
 }
 
-async function main(targetYear) {
+// Liefert ISO-Datum aus einem Button-Text, oder null wenn nicht erkennbar.
+function extractDate(text) {
+  const match = text.match(DATE_REGEX);
+  return match ? parseGermanDate(match[1]) : null;
+}
+
+// Apple blendet einen Hinweisdialog zur Familienfreigabe ein, der saemtliche
+// Klicks auf der Seite abfaengt. Rein informativ (keine Checkbox, keine AGB),
+// wird mit "Weiter" geschlossen.
+async function dismissInfoDialog(page) {
+  try {
+    const button = page.locator('div[role="dialog"] button[data-auto-test-id="RAP2.Global.Button.Continue"]');
+    if (await button.count() > 0 && await button.first().isVisible()) {
+      await button.first().click();
+      await page.waitForTimeout(800);
+      console.log('   ℹ️  Hinweisdialog geschlossen');
+      return true;
+    }
+  } catch (e) {
+    // Dialog ist waehrend der Pruefung verschwunden - nicht weiter schlimm
+  }
+  return false;
+}
+
+// Der gerade aufgeklappte .purchase-Container.
+// WICHTIG: Apple laesst die Detail-DOMs nach dem Zuklappen stehen. Ein globales
+// page.locator(...) zaehlt deshalb auch Reste vorheriger Eintraege - jede
+// Pruefung muss auf diesen Container eingegrenzt werden.
+async function findActivePurchase(page) {
+  for (const purchase of await page.locator('.purchase').all()) {
+    const button = purchase.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').first();
+    if (await button.getAttribute('aria-expanded') === 'true') {
+      return purchase;
+    }
+  }
+  return null;
+}
+
+async function main(targetYear, since) {
   console.log('🍎 Apple Invoice Downloader v2\n');
   console.log('═══════════════════════════════════════\n');
   if (targetYear) {
     console.log(`🎯 Ziel-Jahr: ${targetYear}\n`);
+  }
+  if (since) {
+    console.log(`🎯 Belege ab: ${since}\n`);
   }
   
   const browser = await chromium.launch({ 
@@ -60,7 +105,17 @@ async function main(targetYear) {
   
   const page = await context.newPage();
   page.setDefaultTimeout(CONFIG.timeout);
-  
+
+  // Apple liefert Belege ueber /api/order/<nr>/invoice.html aus. Antwortet die
+  // API mit einem Fehler, gibt es keinen Beleg - ohne dass die Seite das zeigt.
+  let invoiceApiFailed = false;
+  page.on('response', (response) => {
+    if (/\/api\/order\/[^/]+\/invoice\.html/.test(response.url()) && response.status() >= 400) {
+      invoiceApiFailed = true;
+      console.log(`   ⚠️  Apple-API: HTTP ${response.status()} für den Beleg`);
+    }
+  });
+
   try {
     // Zu Apple navigieren
     console.log('🌐 Navigiere zu reportaproblem.apple.com...');
@@ -83,17 +138,21 @@ async function main(targetYear) {
         console.log('✅ Kaufhistorie geladen\n');
       }
       
+      // Hinweisdialog schliessen - er faengt sonst alle folgenden Klicks ab
+      await dismissInfoDialog(page);
+
       // Auf "Alle" umschalten (falls Family Account vorhanden)
       console.log('🔄 Prüfe Account-Auswahl...');
       try {
         const familySelect = page.locator('select[data-auto-test-id="RAP2.FilterPurchases.Select.FamilyMember"]');
         const selectCount = await familySelect.count();
-        
+
         if (selectCount > 0) {
           console.log('   Family Account gefunden - wechsle zu "Alle"');
           await familySelect.selectOption({ label: 'Alle' });
           await page.waitForTimeout(2000);
           await page.waitForSelector('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]');
+          await dismissInfoDialog(page);
           console.log('✅ Auf "Alle" umgeschaltet\n');
         } else {
           console.log('✅ Einzelner Account (kein Family Sharing)\n');
@@ -110,39 +169,51 @@ async function main(targetYear) {
     // SCHRITT 1: Alle Bestellungen sammeln (mit Infinite Scroll)
     console.log('📋 Sammle alle Bestellungen...\n');
 
-    // Scrollen: wenn targetYear gesetzt, bis Einträge aus dem Jahr davor sichtbar sind
-    // (damit wir sicher alle targetYear-Einträge erfasst haben).
-    // Ohne targetYear: Verhalten wie zuvor (stoppt bei currentYear - 1).
+    // Scrollen bis die gewünschte Zeitspanne sicher komplett geladen ist.
+    // - mit since: bis ein Eintrag ÄLTER als since auftaucht
+    // - mit targetYear: bis Einträge aus dem Jahr davor sichtbar sind
+    // - ohne beides: Verhalten wie zuvor (stoppt bei currentYear - 1)
     const stopYear = targetYear
       ? targetYear - 1
       : new Date().getFullYear() - 1;
 
-    console.log(`⏬ Scrolle bis Einträge aus ${stopYear} sichtbar sind${targetYear ? ` (um alles aus ${targetYear} zu erfassen)` : ''}...`);
+    console.log(since
+      ? `⏬ Scrolle bis Einträge vor ${since} sichtbar sind (um alles ab ${since} zu erfassen)...`
+      : `⏬ Scrolle bis Einträge aus ${stopYear} sichtbar sind${targetYear ? ` (um alles aus ${targetYear} zu erfassen)` : ''}...`);
     let previousCount = 0;
     let currentCount = 0;
     let scrollAttempts = 0;
     const maxScrollAttempts = 50;
-    let hasStopYearEntries = false;
+    let reachedStop = false;
 
-    while (scrollAttempts < maxScrollAttempts && !hasStopYearEntries) {
+    while (scrollAttempts < maxScrollAttempts && !reachedStop) {
       // Aktuelle Anzahl zählen
       currentCount = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').count();
 
-      // Prüfe ob wir schon Einträge aus Stop-Jahr haben
+      // Prüfe ob wir weit genug zurück sind
       const allButtons = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').all();
       for (const btn of allButtons) {
         const text = await btn.textContent();
-        if (text.includes(String(stopYear))) {
-          hasStopYearEntries = true;
+        if (since) {
+          // Einträge ohne lesbares Datum beenden das Scrollen nicht
+          const date = extractDate(text);
+          if (date && date < since) {
+            reachedStop = true;
+            break;
+          }
+        } else if (text.includes(String(stopYear))) {
+          reachedStop = true;
           break;
         }
       }
 
-      if (hasStopYearEntries) {
-        console.log(`✅ Einträge aus ${stopYear} gefunden (${currentCount} Käufe geladen)\n`);
+      if (reachedStop) {
+        console.log(since
+          ? `✅ Einträge vor ${since} gefunden (${currentCount} Käufe geladen)\n`
+          : `✅ Einträge aus ${stopYear} gefunden (${currentCount} Käufe geladen)\n`);
         break;
       }
-      
+
       // Ans Ende scrollen
       await page.evaluate(() => {
         window.scrollTo(0, document.body.scrollHeight);
@@ -153,7 +224,9 @@ async function main(targetYear) {
       
       // Wenn keine neuen Einträge, sind wir am Ende
       if (currentCount === previousCount) {
-        console.log(`✅ Ende der Liste erreicht (${currentCount} Käufe, kein ${stopYear} gefunden)\n`);
+        console.log(since
+          ? `✅ Ende der Liste erreicht (${currentCount} Käufe, nichts vor ${since} gefunden)\n`
+          : `✅ Ende der Liste erreicht (${currentCount} Käufe, kein ${stopYear} gefunden)\n`);
         break;
       }
       
@@ -181,17 +254,23 @@ async function main(targetYear) {
         
         const buttonText = await button.textContent();
         
-        const dateMatch = buttonText.match(/(\d{1,2}\.\s+\w+\.?\s+\d{4})/);
         const amountMatch = buttonText.match(/([\d,]+)\s*€/);
         const orderIdMatch = buttonText.match(/([A-Z0-9]{10,})/);
-        
+
         if (orderIdMatch) {
           const orderId = orderIdMatch[1];
-          const date = dateMatch ? parseGermanDate(dateMatch[1]) : 'unknown';
+          const parsedDate = extractDate(buttonText);
+          const date = parsedDate || 'unknown';
           const amount = amountMatch ? amountMatch[1].replace(',', '.') : 'unknown';
 
-          // Jahresfilter: nur wenn targetYear gesetzt ist
-          if (targetYear && !date.startsWith(String(targetYear))) {
+          // Datumsfilter. Einträge ohne lesbares Datum werden bewusst NICHT
+          // verworfen - lieber ein Beleg zu viel als ein fehlender.
+          if (!parsedDate) {
+            console.log(`?  Datum nicht erkennbar - ${orderId} (wird trotzdem geladen)`);
+          } else if (since && parsedDate < since) {
+            console.log(`↷ ${date} - ${orderId} (übersprungen, vor ${since})`);
+            continue;
+          } else if (targetYear && !parsedDate.startsWith(String(targetYear))) {
             console.log(`↷ ${date} - ${orderId} (übersprungen, nicht ${targetYear})`);
             continue;
           }
@@ -209,56 +288,66 @@ async function main(targetYear) {
           await button.click();
           await page.waitForTimeout(800); // Mehr Zeit zum Laden
           
-          // Prüfen ob Beleg verfügbar ist
-          const noInvoice = await page.locator('div[data-auto-test-id="RAP2.PurchaseList.PurchaseDetails.Label.NoInvoice"]').count();
-          const hasInvoice = noInvoice === 0;
-          
+          // Warte kurz damit die Details geladen sind
+          await page.waitForTimeout(500);
+
+          // Alles nur innerhalb des aufgeklappten Eintrags prüfen - global
+          // wuerden Reste bereits zugeklappter Eintraege mitgezaehlt.
+          const activePurchase = await findActivePurchase(page);
+
+          if (!activePurchase) {
+            console.log(`   ⚠️  Kein aufgeklappter Eintrag gefunden - ${orderId} übersprungen`);
+            await page.waitForTimeout(300);
+            continue;
+          }
+
+          // Warten bis die Details wirklich da sind. Ohne das koennte ein
+          // langsam nachgeladener Beleg-Button als "kein Beleg" durchgehen -
+          // ein fehlender Beleg faellt in der Buchhaltung nicht auf.
+          const receiptSelector = 'button[data-auto-test-id="RAP2.PurchaseList.PurchaseDetails.Button.ViewReceipt"]';
+          const noInvoiceSelector = 'div[data-auto-test-id="RAP2.PurchaseList.PurchaseDetails.Label.NoInvoice"]';
+          let detailsReady = false;
+          for (let wait = 0; wait < 12; wait++) {
+            const receipts = await activePurchase.locator(receiptSelector).count();
+            const labels = await activePurchase.locator(noInvoiceSelector).count();
+            const text = await activePurchase.textContent();
+            if (receipts > 0 || labels > 0 || /kostenlos/i.test(text)) {
+              detailsReady = true;
+              break;
+            }
+            await page.waitForTimeout(500);
+          }
+
+          // Entscheidend ist, ob es einen "Beleg anzeigen"-Button gibt.
+          // Das NoInvoice-Label allein reicht nicht: Gratis-Kaeufe (0,00 €)
+          // tragen es nicht, haben aber trotzdem keinen Beleg.
+          const hasInvoice = await activePurchase.locator(receiptSelector).count() > 0;
+
+          if (!detailsReady) {
+            console.log(`   ⚠️  ${orderId}: Details luden nicht - bitte manuell prüfen`);
+          }
+
           // Produktname direkt hier extrahieren
           let productName = 'unknown';
           if (hasInvoice) {
             try {
-              // Warte kurz damit die Produktliste geladen ist
-              await page.waitForTimeout(500);
-              
               // Die Produkte sind in .pli-list, nicht in .purchase-details!
-              // Wir müssen den parent .purchase Container finden der gerade expanded ist
-              
-              // Finde alle purchase Container
-              const allPurchases = await page.locator('.purchase').all();
-              
-              // Suche denjenigen mit aria-expanded="true" Button
-              let activePurchase = null;
-              for (const purchase of allPurchases) {
-                const expandButton = await purchase.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').first();
-                const isExpanded = await expandButton.getAttribute('aria-expanded');
-                
-                if (isExpanded === 'true') {
-                  activePurchase = purchase;
-                  break;
-                }
-              }
-              
-              if (activePurchase) {
-                // Hole Produkttitel aus diesem Purchase Container
-                const titleDivs = await activePurchase.locator('.pli-title div[aria-label]').all();
-                
-                if (titleDivs.length > 0) {
-                  const names = [];
-                  for (let idx = 0; idx < Math.min(titleDivs.length, 2); idx++) {
-                    const ariaLabel = await titleDivs[idx].getAttribute('aria-label');
-                    if (ariaLabel && ariaLabel.trim()) {
-                      names.push(ariaLabel.trim());
-                    }
-                  }
-                  if (names.length > 0) {
-                    productName = names.join('_')
-                      .substring(0, 40)
-                      .replace(/[^a-zA-Z0-9äöüÄÖÜß\s]/g, '')
-                      .replace(/\s+/g, '_');
+              const titleDivs = await activePurchase.locator('.pli-title div[aria-label]').all();
+
+              if (titleDivs.length > 0) {
+                const names = [];
+                for (let idx = 0; idx < Math.min(titleDivs.length, 2); idx++) {
+                  const ariaLabel = await titleDivs[idx].getAttribute('aria-label');
+                  if (ariaLabel && ariaLabel.trim()) {
+                    names.push(ariaLabel.trim());
                   }
                 }
-              } else {
-                console.log(`   ⚠️  Kein expanded purchase gefunden`);
+                if (names.length > 0) {
+                  productName = names.join('_')
+                    .substring(0, 40)
+                    .replace(/[^a-zA-Z0-9äöüÄÖÜß\s]/g, '')
+                    .replace(/\s+/g, '_');
+                }
               }
             } catch (e) {
               console.log(`   ⚠️  Produktname-Fehler: ${e.message}`);
@@ -308,6 +397,7 @@ async function main(targetYear) {
     
     let successCount = 0;
     let errorCount = 0;
+    const failedOrders = [];
     
     for (let i = 0; i < orders.length; i++) {
       const order = orders[i];
@@ -320,12 +410,15 @@ async function main(targetYear) {
           waitUntil: 'networkidle'
         });
         
+        await dismissInfoDialog(page);
+
         // Auf "Alle" schalten (falls vorhanden)
         try {
           const familySelect = page.locator('select[data-auto-test-id="RAP2.FilterPurchases.Select.FamilyMember"]');
           if (await familySelect.count() > 0) {
             await familySelect.selectOption({ label: 'Alle' });
             await page.waitForTimeout(1500);
+            await dismissInfoDialog(page);
           }
         } catch (e) {
           // Kein Family Account - einfach weitermachen
@@ -386,23 +479,65 @@ async function main(targetYear) {
         const productName = order.productName || 'unknown';
         console.log(`📦 Produkt: ${productName}`);
         
-        // Beleg-Button finden und klicken
+        // Beleg-Button finden und klicken - nur im aufgeklappten Eintrag,
+        // sonst erwischt man den Beleg eines anderen Kaufs
         console.log('📄 Öffne Beleg...');
-        const invoiceButton = page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseDetails.Button.ViewReceipt"]');
-        
+        const activePurchase = await findActivePurchase(page);
+
+        if (!activePurchase) {
+          console.log('❌ Eintrag liess sich nicht aufklappen');
+          errorCount++;
+          failedOrders.push({ ...order, grund: 'Eintrag liess sich nicht aufklappen' });
+          continue;
+        }
+
+        const invoiceButton = activePurchase.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseDetails.Button.ViewReceipt"]').first();
+
         if (await invoiceButton.count() === 0) {
           console.log('❌ Beleg-Button nicht gefunden');
           errorCount++;
+          failedOrders.push({ ...order, grund: 'Beleg-Button nicht gefunden' });
           continue;
         }
-        
+
+        invoiceApiFailed = false;
         await invoiceButton.click();
-        
+
         // Warten bis die Rechnung geladen ist
         // (könnte Modal sein oder neue Seite)
-        await page.waitForLoadState('networkidle', { timeout: 15000 });
-        await page.waitForTimeout(3000); // Extra Zeit zum Rendern
-        
+        await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+
+        // Apple laedt den Beleg per API in ein Overlay nach, das solange die
+        // Klasse "loading" traegt. Verschwindet es wieder, hat die API den
+        // Beleg nicht geliefert - dann darf kein leeres PDF entstehen.
+        const overlayVisible = await page.locator('.receipt-overlay').count() > 0;
+        if (overlayVisible) {
+          const state = await page.waitForFunction(() => {
+            const ov = document.querySelector('.receipt-overlay');
+            if (!ov) return 'gone';
+            return ov.classList.contains('loading') ? false : 'ready';
+          }, { timeout: 45000 }).then(h => h.jsonValue()).catch(() => 'timeout');
+
+          if (state !== 'ready') {
+            const grund = invoiceApiFailed
+              ? 'Apple-API lieferte einen Fehler'
+              : `Beleg-Overlay ${state === 'gone' ? 'wurde geschlossen' : 'lud nicht fertig'}`;
+            console.log(`❌ Beleg nicht abrufbar (${grund})`);
+            errorCount++;
+            failedOrders.push({ ...order, grund });
+            continue;
+          }
+        }
+
+        await page.waitForTimeout(2000); // Extra Zeit zum Rendern
+
+        if (invoiceApiFailed) {
+          console.log('❌ Beleg nicht abrufbar (Apple-API lieferte einen Fehler)');
+          errorCount++;
+          failedOrders.push({ ...order, grund: 'Apple-API lieferte einen Fehler' });
+          continue;
+        }
+
         const currentUrl = page.url();
         console.log(`   URL: ...${currentUrl.substring(Math.max(0, currentUrl.length - 50))}`);
         
@@ -413,42 +548,55 @@ async function main(targetYear) {
         console.log('💾 Speichere PDF...');
         console.log(`   Pfad: ${filepath}`);
         
+        // Erst in eine temporaere Datei schreiben, damit ein misslungener
+        // Versuch keinen bereits vorhandenen, gueltigen Beleg zerstoert.
+        const tempPath = `${filepath}.part`;
+
         try {
           await page.pdf({
-            path: filepath,
+            path: tempPath,
             format: 'A4',
             printBackground: true,
             margin: { top: '10mm', right: '10mm', bottom: '10mm', left: '10mm' }
           });
-          
+
           console.log('   ✓ PDF-Funktion ausgeführt');
-          
+
           // Prüfe ob Datei existiert
-          if (!fs.existsSync(filepath)) {
+          if (!fs.existsSync(tempPath)) {
             console.log('❌ FEHLER: PDF-Datei wurde nicht erstellt!');
             errorCount++;
+            failedOrders.push({ ...order, grund: 'PDF wurde nicht erstellt' });
             continue;
           }
-          
+
           // Prüfe ob PDF nicht leer ist
-          const stats = fs.statSync(filepath);
+          const stats = fs.statSync(tempPath);
           console.log(`   ✓ Dateigröße: ${stats.size} bytes`);
-          
+
           if (stats.size < 5000) {
-            console.log(`⚠️  PDF scheint leer zu sein (${stats.size} bytes)`);
+            // Leeres PDF verwerfen - es saehe sonst wie ein gueltiger Beleg
+            // aus und wuerde in der Buchhaltung fehlen, ohne aufzufallen.
+            console.log(`⚠️  PDF scheint leer zu sein (${stats.size} bytes) - wird verworfen`);
+            fs.unlinkSync(tempPath);
             errorCount++;
+            failedOrders.push({ ...order, grund: `PDF blieb leer (${stats.size} bytes)` });
           } else {
+            fs.renameSync(tempPath, filepath);
             console.log(`✅ Gespeichert: ${filename} (${Math.round(stats.size / 1024)}kb)`);
             successCount++;
           }
         } catch (pdfError) {
+          if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
           console.log(`❌ PDF-Fehler: ${pdfError.message}`);
           errorCount++;
+          failedOrders.push({ ...order, grund: `PDF-Fehler: ${pdfError.message}` });
         }
-        
+
       } catch (error) {
         console.log(`❌ Fehler: ${error.message}`);
         errorCount++;
+        failedOrders.push({ ...order, grund: error.message });
       }
     }
     
@@ -459,6 +607,14 @@ async function main(targetYear) {
     console.log(`✅ Erfolgreich: ${successCount}`);
     console.log(`❌ Fehler: ${errorCount}`);
     console.log(`📁 Gespeichert in: ${downloadPath}`);
+
+    if (failedOrders.length > 0) {
+      console.log('\nNicht geladen:');
+      for (const f of failedOrders) {
+        console.log(`  ${f.date} - ${f.amount}€ - ${f.orderId}`);
+        console.log(`      ${f.grund}`);
+      }
+    }
     console.log('═══════════════════════════════════════\n');
     
   } catch (error) {
@@ -478,14 +634,19 @@ if (args.includes('--help') || args.includes('-h')) {
 ═══════════════════════════════════════
 
 VERWENDUNG:
-  node apple-invoice-downloader-v2.js [--year YYYY]
+  node apple-invoice-downloader-v2.js [--year YYYY] [--since YYYY-MM-DD]
 
 OPTIONEN:
-  --year YYYY    Nur Rechnungen aus dem angegebenen Jahr laden
-                 (Standard: ohne Filter – alle geladenen Einträge)
+  --year YYYY          Nur Rechnungen aus dem angegebenen Jahr laden
+                       (Standard: ohne Filter – alle geladenen Einträge)
+  --since YYYY-MM-DD   Nur Rechnungen ab diesem Datum (inklusive) laden
 
-BEISPIEL:
+  Einträge, deren Datum sich nicht lesen lässt, werden von beiden
+  Filtern durchgelassen statt verworfen.
+
+BEISPIELE:
   node apple-invoice-downloader-v2.js --year 2024
+  node apple-invoice-downloader-v2.js --since 2026-04-01
 
 UNTERSCHIED ZU V1:
   - Sammelt ERST alle Bestellnummern
@@ -511,8 +672,22 @@ if (yearIdx !== -1 && args[yearIdx + 1]) {
   }
 }
 
+// --since parsen (optional – ohne Flag kein Filter)
+let since = null;
+const sinceIdx = args.indexOf('--since');
+if (sinceIdx !== -1 && args[sinceIdx + 1]) {
+  const raw = args[sinceIdx + 1];
+  const isValid = /^\d{4}-\d{2}-\d{2}$/.test(raw) && !Number.isNaN(Date.parse(raw));
+  if (isValid) {
+    since = raw;
+  } else {
+    console.error(`❌ Ungültiges Datum: ${raw} (erwartet: YYYY-MM-DD)`);
+    process.exit(1);
+  }
+}
+
 // Start
 console.log('Starte in 2 Sekunden...\n');
 setTimeout(() => {
-  main(targetYear).catch(console.error);
+  main(targetYear, since).catch(console.error);
 }, 2000);

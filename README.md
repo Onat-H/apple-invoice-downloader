@@ -76,6 +76,19 @@ node apple-invoice-downloader-v2.js
 
 Die Session ist gespeichert - **kein Login mehr nötig!** 🎉
 
+### Zeitraum eingrenzen
+
+```bash
+# Nur Belege ab einem Datum (inklusive)
+node apple-invoice-downloader-v2.js --since 2026-04-01
+
+# Nur Belege eines Jahres
+node apple-invoice-downloader-v2.js --year 2025
+```
+
+Ohne Flag wird nicht gefiltert. Einträge, deren Datum sich nicht lesen lässt,
+lassen beide Filter durch - lieber ein Beleg zu viel als ein fehlender.
+
 ## 📁 Ergebnis
 
 Alle PDFs landen in:
@@ -88,6 +101,20 @@ Alle PDFs landen in:
 ```
 
 ## 🐛 Troubleshooting
+
+### "Beleg nicht abrufbar (Apple-API lieferte einen Fehler)"
+
+Für manche Käufe - beobachtet bei AppleCare-Abos - antwortet Apples eigene
+Beleg-Schnittstelle mit HTTP 400. Der Beleg lässt sich dann auch von Hand im
+Browser nicht öffnen. Das Script speichert in dem Fall bewusst kein PDF, damit
+kein leerer Beleg wie ein gültiger aussieht, und listet den Kauf am Ende unter
+"Nicht geladen" auf. Hilft nur: später erneut versuchen oder bei Apple anfragen.
+
+### Käufe ohne Beleg
+
+Gratis-Käufe (0,00 €) bekommen von Apple grundsätzlich keinen Beleg
+("Dieser Kauf ist kostenlos. Du erhältst daher keinen Beleg"). Sie werden
+übersprungen und tauchen im Log mit `⊘` auf.
 
 ### "Session expired"
 ```bash
