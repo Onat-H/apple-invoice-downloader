@@ -78,7 +78,25 @@ async function findActivePurchase(page) {
   return null;
 }
 
-async function main(targetYear, since) {
+// Laedt per Scrollen die naechsten Eintraege nach und liefert die neue Anzahl.
+// Apple braucht dafuer unterschiedlich lange; nach einer festen Sekunde wurde
+// die Liste oft faelschlich fuer zu Ende gehalten. Deshalb bis zu 10 s warten
+// und dabei erneut scrollen, falls das erste Scroll-Ereignis verpufft ist.
+// Gleiche Anzahl wie vorher = die Liste ist wirklich zu Ende.
+async function scrollForMore(page, previousCount) {
+  const selector = 'button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]';
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await page.waitForTimeout(500);
+    const count = await page.locator(selector).count();
+    if (count > previousCount) {
+      return count;
+    }
+  }
+  return previousCount;
+}
+
+async function main(targetYear, since, skipExisting) {
   console.log('🍎 Apple Invoice Downloader v2\n');
   console.log('═══════════════════════════════════════\n');
   if (targetYear) {
@@ -86,6 +104,9 @@ async function main(targetYear, since) {
   }
   if (since) {
     console.log(`🎯 Belege ab: ${since}\n`);
+  }
+  if (skipExisting) {
+    console.log('↷ Bereits vorhandene Belege werden übersprungen\n');
   }
   
   const browser = await chromium.launch({ 
@@ -127,16 +148,16 @@ async function main(targetYear, since) {
     console.log('⏳ Warte auf Kaufhistorie (Login falls nötig)...');
     
     try {
+      // 5 Minuten: Login inkl. 2FA dauert laenger als die frueheren 60 s.
+      // Mit gueltiger Session kommt die Liste ohnehin sofort.
       await page.waitForSelector('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]', {
-        timeout: 60000
+        timeout: 300000
       });
-      
-      if (!hasSession) {
-        await context.storageState({ path: CONFIG.sessionFile });
-        console.log('✅ Session gespeichert!\n');
-      } else {
-        console.log('✅ Kaufhistorie geladen\n');
-      }
+
+      // Immer speichern: War die vorhandene Session abgelaufen, wird sie so
+      // nach dem Login durch die frische ersetzt (frueher blieb die alte liegen).
+      await context.storageState({ path: CONFIG.sessionFile });
+      console.log(hasSession ? '✅ Kaufhistorie geladen, Session aufgefrischt\n' : '✅ Session gespeichert!\n');
       
       // Hinweisdialog schliessen - er faengt sonst alle folgenden Klicks ab
       await dismissInfoDialog(page);
@@ -180,7 +201,6 @@ async function main(targetYear, since) {
     console.log(since
       ? `⏬ Scrolle bis Einträge vor ${since} sichtbar sind (um alles ab ${since} zu erfassen)...`
       : `⏬ Scrolle bis Einträge aus ${stopYear} sichtbar sind${targetYear ? ` (um alles aus ${targetYear} zu erfassen)` : ''}...`);
-    let previousCount = 0;
     let currentCount = 0;
     let scrollAttempts = 0;
     const maxScrollAttempts = 50;
@@ -191,9 +211,8 @@ async function main(targetYear, since) {
       currentCount = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').count();
 
       // Prüfe ob wir weit genug zurück sind
-      const allButtons = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').all();
-      for (const btn of allButtons) {
-        const text = await btn.textContent();
+      const visibleTexts = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').allTextContents();
+      for (const text of visibleTexts) {
         if (since) {
           // Einträge ohne lesbares Datum beenden das Scrollen nicht
           const date = extractDate(text);
@@ -214,24 +233,18 @@ async function main(targetYear, since) {
         break;
       }
 
-      // Ans Ende scrollen
-      await page.evaluate(() => {
-        window.scrollTo(0, document.body.scrollHeight);
-      });
-      
-      // Warten bis neue Einträge geladen sind
-      await page.waitForTimeout(1500);
-      
+      // Ans Ende scrollen und auf neue Einträge warten
+      const newCount = await scrollForMore(page, currentCount);
+
       // Wenn keine neuen Einträge, sind wir am Ende
-      if (currentCount === previousCount) {
+      if (newCount === currentCount) {
         console.log(since
           ? `✅ Ende der Liste erreicht (${currentCount} Käufe, nichts vor ${since} gefunden)\n`
           : `✅ Ende der Liste erreicht (${currentCount} Käufe, kein ${stopYear} gefunden)\n`);
         break;
       }
       
-      console.log(`   ${currentCount} Käufe geladen...`);
-      previousCount = currentCount;
+      console.log(`   ${newCount} Käufe geladen...`);
       scrollAttempts++;
     }
     
@@ -244,16 +257,33 @@ async function main(targetYear, since) {
     await page.waitForTimeout(500);
     
     const orders = [];
-    const disclosureButtons = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').all();
-    
-    for (let i = 0; i < disclosureButtons.length; i++) {
+    let skippedCount = 0;
+
+    // Alle Kopfzeilen in einem Rutsch lesen. Frueher wurde fuer jeden Eintrag
+    // die komplette Liste neu geholt - bei 500 Kaeufen rund 20 Minuten.
+    const headerTexts = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').allTextContents();
+
+    // Mit --skip-existing: Bestellnummern, die schon als PDF vorliegen
+    const existingOrderIds = new Set();
+    if (skipExisting) {
+      const dir = path.join(process.cwd(), CONFIG.downloadDir);
+      if (fs.existsSync(dir)) {
+        for (const f of fs.readdirSync(dir)) {
+          const m = f.match(/_([A-Z0-9]{10,})\.pdf$/);
+          if (m && fs.statSync(path.join(dir, f)).size >= 5000) {
+            existingOrderIds.add(m[1]);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < headerTexts.length; i++) {
       try {
-        // Wichtig: Buttons NEU laden da React re-rendert
-        const buttons = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').all();
-        const button = buttons[i];
-        
-        const buttonText = await button.textContent();
-        
+        // nth() wird bei jeder Verwendung neu aufgeloest - wichtig, da React
+        // beim Auf- und Zuklappen neu rendert
+        const button = page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').nth(i);
+        const buttonText = headerTexts[i];
+
         const amountMatch = buttonText.match(/([\d,]+)\s*€/);
         const orderIdMatch = buttonText.match(/([A-Z0-9]{10,})/);
 
@@ -272,6 +302,14 @@ async function main(targetYear, since) {
             continue;
           } else if (targetYear && !parsedDate.startsWith(String(targetYear))) {
             console.log(`↷ ${date} - ${orderId} (übersprungen, nicht ${targetYear})`);
+            continue;
+          }
+
+          // Schon vorhandene Belege gar nicht erst aufklappen - das Aufklappen
+          // ist der langsame Teil der Sammelphase.
+          if (existingOrderIds.has(orderId)) {
+            console.log(`↷ ${date} - ${orderId} (schon vorhanden)`);
+            skippedCount++;
             continue;
           }
 
@@ -370,7 +408,7 @@ async function main(targetYear, since) {
       }
     }
     
-    console.log(`\n📦 ${orders.length} Bestellungen mit Belegen gefunden\n`);
+    console.log(`\n📦 ${orders.length} Bestellungen mit Belegen gefunden${skippedCount ? ` (dazu ${skippedCount} schon vorhanden)` : ''}\n`);
     
     if (orders.length === 0) {
       console.log('⚠️  Keine Bestellungen zum Herunterladen gefunden!');
@@ -403,7 +441,7 @@ async function main(targetYear, since) {
       const order = orders[i];
       console.log(`\n[${i + 1}/${orders.length}] ${order.orderId}`);
       console.log('─'.repeat(40));
-      
+
       try {
         // Zurück zur Hauptseite
         await page.goto('https://reportaproblem.apple.com/', {
@@ -430,31 +468,21 @@ async function main(targetYear, since) {
         // Scrolle durch die Liste bis wir die Bestellung finden
         let targetButton = null;
         let scrollAttempts = 0;
-        const maxScrollAttempts = 20;
-        
+        // Bis Anfang 2025 sind es ~18 Nachladeschritte (je ~30 Kaeufe)
+        const maxScrollAttempts = 60;
+        const match = page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]', { hasText: order.orderId });
+
         while (!targetButton && scrollAttempts < maxScrollAttempts) {
-          const allButtons = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').all();
-          
-          // Suche in aktuell geladenen Buttons
-          for (const btn of allButtons) {
-            const text = await btn.textContent();
-            if (text.includes(order.orderId)) {
-              targetButton = btn;
-              break;
-            }
+          // Ein einziger Aufruf statt jede Kopfzeile einzeln abzufragen
+          if (await match.count() > 0) {
+            targetButton = match.first();
+            break;
           }
-          
-          // Wenn gefunden, fertig
-          if (targetButton) break;
-          
+
           // Sonst weiter scrollen
-          const currentCount = allButtons.length;
-          await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-          await page.waitForTimeout(1000);
-          
-          // Prüfe ob neue Einträge geladen wurden
-          const newCount = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').count();
-          
+          const currentCount = await page.locator('button[data-auto-test-id="RAP2.PurchaseList.PurchaseHeader.Button.ToggleDisclosure"]').count();
+          const newCount = await scrollForMore(page, currentCount);
+
           if (newCount === currentCount) {
             // Keine neuen Einträge mehr
             console.log(`   ⚠️  Ende der Liste erreicht, Bestellung nicht gefunden`);
@@ -606,6 +634,9 @@ async function main(targetYear, since) {
     console.log('═══════════════════════════════════════');
     console.log(`✅ Erfolgreich: ${successCount}`);
     console.log(`❌ Fehler: ${errorCount}`);
+    if (skippedCount > 0) {
+      console.log(`↷ Übersprungen (schon vorhanden): ${skippedCount}`);
+    }
     console.log(`📁 Gespeichert in: ${downloadPath}`);
 
     if (failedOrders.length > 0) {
@@ -640,6 +671,9 @@ OPTIONEN:
   --year YYYY          Nur Rechnungen aus dem angegebenen Jahr laden
                        (Standard: ohne Filter – alle geladenen Einträge)
   --since YYYY-MM-DD   Nur Rechnungen ab diesem Datum (inklusive) laden
+  --skip-existing      Belege überspringen, die schon als PDF vorliegen
+                       (erkannt an der Bestellnummer im Dateinamen)
+  --out DIR            Zielordner (Standard: downloads)
 
   Einträge, deren Datum sich nicht lesen lässt, werden von beiden
   Filtern durchgelassen statt verworfen.
@@ -686,8 +720,21 @@ if (sinceIdx !== -1 && args[sinceIdx + 1]) {
   }
 }
 
+// --skip-existing: Belege, die schon als PDF vorliegen, nicht neu laden
+const skipExisting = args.includes('--skip-existing');
+
+// --out DIR: Zielordner statt ./downloads
+const outIdx = args.indexOf('--out');
+if (outIdx !== -1) {
+  if (!args[outIdx + 1] || args[outIdx + 1].startsWith('--')) {
+    console.error('❌ --out braucht einen Ordner');
+    process.exit(1);
+  }
+  CONFIG.downloadDir = args[outIdx + 1];
+}
+
 // Start
 console.log('Starte in 2 Sekunden...\n');
 setTimeout(() => {
-  main(targetYear, since).catch(console.error);
+  main(targetYear, since, skipExisting).catch(console.error);
 }, 2000);

@@ -89,6 +89,16 @@ node apple-invoice-downloader-v2.js --year 2025
 Ohne Flag wird nicht gefiltert. Einträge, deren Datum sich nicht lesen lässt,
 lassen beide Filter durch - lieber ein Beleg zu viel als ein fehlender.
 
+### Lücken nachladen
+
+```bash
+# Nur fehlende Belege holen, vorhandene PDFs bleiben unangetastet
+node apple-invoice-downloader-v2.js --year 2025 --skip-existing --out downloads/2025
+```
+
+`--skip-existing` erkennt vorhandene Belege an der Bestellnummer im Dateinamen.
+`--out` legt den Zielordner fest (Standard: `downloads`).
+
 ## 📁 Ergebnis
 
 Alle PDFs landen in:
@@ -117,14 +127,13 @@ Gratis-Käufe (0,00 €) bekommen von Apple grundsätzlich keinen Beleg
 übersprungen und tauchen im Log mit `⊘` auf.
 
 ### "Session expired"
-```bash
-rm apple-session.json
-node apple-invoice-downloader-v2.js
-```
+Einfach neu starten und dich im Browserfenster anmelden. Die Session wird nach
+jedem erfolgreichen Laden der Kaufhistorie neu gespeichert, eine abgelaufene
+`apple-session.json` wird dabei automatisch ersetzt.
 
 ### Script hängt beim Login
-- Warte bis Kaufhistorie vollständig geladen ist (60 Sekunden Zeit)
-- Falls Timeout: Session löschen und neu starten
+- Für Login inkl. 2FA hast du 5 Minuten Zeit
+- Falls Timeout: einfach neu starten
 
 ### Node.js nicht gefunden
 ```bash
